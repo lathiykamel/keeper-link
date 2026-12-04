@@ -1,0 +1,1 @@
+{"name":"keeper-link","version":"1.0.0","main":"index.js","scripts":{"start":"node index.js"},"engines":{"node":">=20"},"dependencies":{"@whiskeysockets/baileys":"^6.7.18","qrcode":"^1.5.4","pino":"^9.0.0"}}
