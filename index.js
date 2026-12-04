@@ -69,7 +69,7 @@ async function start(){
     if(u.connection==='close'){
       const code=u.lastDisconnect?.error?.output?.statusCode;
       if(code===DisconnectReason.loggedOut){ await rpc('wk_ba_reset',{}).catch(()=>{}); await setQr(null,'loggedout'); setTimeout(start,3000); }
-      else { await setQr(null,'reconnecting'); setTimeout(start,Math.min(60000,3000*(++fails))); }
+      else { const fast=(code===408||code===515||code===DisconnectReason.restartRequired||code===DisconnectReason.timedOut); await setQr(null,'reconnecting'); setTimeout(start,fast?1500:Math.min(60000,3000*(++fails))); }
     }});
   sock.ev.on('messages.upsert',async({messages,type})=>{ if(type!=='notify')return; for(const m of messages){ try{await handle(sock,m);}catch(e){console.error('msg',e.message);} } });
 }
