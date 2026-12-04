@@ -73,5 +73,6 @@ async function start(){
     }});
   sock.ev.on('messages.upsert',async({messages,type})=>{ if(type!=='notify')return; for(const m of messages){ try{await handle(sock,m);}catch(e){console.error('msg',e.message);} } });
 }
+setInterval(()=>{ if(status==='connected') setQr(null,'connected'); },60000);
 process.on('unhandledRejection',e=>console.error('unh',e&&e.message));
 start();
