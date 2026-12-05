@@ -25,7 +25,17 @@ async function loadAuth(){
     set:async(d)=>{for(const t in d)for(const id in d[t])put(t+'-'+id,d[t][id]);}};
   return {creds,keys,saveCreds:async()=>put('creds',creds),flush};
 }
-async function setQr(img,st){status=st; try{await rpc('wk_qr_set',{p_img:img,p_status:st});}catch(e){console.error('qr',e.message);}}
+let cur=null, off=false, starting=false;
+async function setQr(img,st,want){status=st; try{const r=await rpc('wk_qr_set',{p_img:img,p_status:st,p_want:want===undefined?null:want}); return r;}catch(e){console.error('qr',e.message);} return null;}
+async function goOff(){ off=true; try{ if(cur){ try{await cur.logout();}catch(e){} try{cur.end(undefined);}catch(e){} cur=null; } }catch(e){} await rpc('wk_ba_reset',{}).catch(()=>{}); await setQr(null,'off',false); }
+async function tick(){ // every 15s: heartbeat and on/off control
+  try{
+    const r=await rpc('wk_qr_ping',{});
+    const want=!(r&&r.want===false);
+    if(!want && !off) await goOff();
+    else if(want && off){ off=false; status='starting'; start(); }
+  }catch(e){console.error('tick',e.message);}
+}
 function text(m){const x=m.message||{};
   return x.conversation||x.extendedTextMessage?.text||x.imageMessage?.caption||x.videoMessage?.caption||x.documentMessage?.caption||
    (x.imageMessage?'📷 صورة':x.videoMessage?'🎥 فيديو':x.audioMessage?'🎤 رسالة صوتية':x.documentMessage?('📄 '+(x.documentMessage.fileName||'ملف')):x.stickerMessage?'استيكر':'')||'';}
@@ -59,20 +69,23 @@ async function handle(sock,m){
 }
 let fails=0;
 async function start(){
+  if(off) return; if(cur){ try{cur.end(undefined);}catch(e){} cur=null; }
   let a; try{a=await loadAuth();}catch(e){console.error('auth',e.message); setTimeout(start,15000); return;}
   const {version}=await fetchLatestBaileysVersion().catch(()=>({version:undefined}));
   const sock=makeWASocket({version,auth:{creds:a.creds,keys:makeCacheableSignalKeyStore(a.keys,log)},logger:log,browser:Browsers.ubuntu('Chrome'),printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,generateHighQualityLinkPreview:false});
+  cur=sock;
   sock.ev.on('creds.update',a.saveCreds);
   sock.ev.on('connection.update',async u=>{
+    if(off||cur!==sock) return;
     if(u.qr){ const img=await QR.toDataURL(u.qr,{margin:2,width:320}); await setQr(img,'qr'); }
     if(u.connection==='open'){ fails=0; await setQr(null,'connected'); }
     if(u.connection==='close'){
       const code=u.lastDisconnect?.error?.output?.statusCode;
-      if(code===DisconnectReason.loggedOut){ await rpc('wk_ba_reset',{}).catch(()=>{}); await setQr(null,'loggedout'); setTimeout(start,3000); }
+      if(code===DisconnectReason.loggedOut){ off=true; cur=null; await rpc('wk_ba_reset',{}).catch(()=>{}); await setQr(null,'off',false); }
       else { const fast=(code===408||code===515||code===DisconnectReason.restartRequired||code===DisconnectReason.timedOut); await setQr(null,'reconnecting'); setTimeout(start,fast?1500:Math.min(60000,3000*(++fails))); }
     }});
   sock.ev.on('messages.upsert',async({messages,type})=>{ if(type!=='notify')return; for(const m of messages){ try{await handle(sock,m);}catch(e){console.error('msg',e.message);} } });
 }
-setInterval(()=>{ if(status==='connected') setQr(null,'connected'); },60000);
+setInterval(tick,15000);
 process.on('unhandledRejection',e=>console.error('unh',e&&e.message));
-start();
+(async()=>{ try{ const r=await rpc('wk_qr_ping',{}); if(r&&r.want===false){ off=true; await setQr(null,'off',false); return; } }catch(e){} start(); })();
