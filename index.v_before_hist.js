@@ -1,0 +1,91 @@
+const http=require('http');
+const pino=require('pino');
+const QR=require('qrcode');
+const B=require('@whiskeysockets/baileys');
+const {default:makeWASocket,DisconnectReason,initAuthCreds,BufferJSON,proto,fetchLatestBaileysVersion,makeCacheableSignalKeyStore,downloadMediaMessage,Browsers}=B;
+const SB=process.env.SB_URL, ANON=process.env.SB_ANON, TOK=process.env.DEVICE_TOKEN;
+const log=pino({level:'warn'});
+async function rpc(fn,args){
+  const r=await fetch(SB+'/rest/v1/rpc/'+fn,{method:'POST',headers:{apikey:ANON,Authorization:'Bearer '+ANON,'Content-Type':'application/json'},body:JSON.stringify({p_token:TOK,...args})});
+  const t=await r.text(); if(!r.ok) throw new Error(fn+' '+r.status+' '+t.slice(0,200)); return t?JSON.parse(t):{};
+}
+http.createServer((q,s)=>{s.writeHead(200,{'content-type':'text/plain'});s.end('ok');}).listen(process.env.PORT||3000);
+let status='starting';
+const labels=new Map(); // jid -> {chat,group}
+const gcache=new Map();
+async function loadAuth(){
+  const all=await rpc('wk_ba_all',{});
+  const cache={}; for(const k in all){ cache[k]=JSON.parse(all[k],BufferJSON.reviver); }
+  const pend={}; let timer=null;
+  const flush=async()=>{timer=null; const it=pend_take(); if(Object.keys(it).length) try{await rpc('wk_ba_set',{p_items:it});}catch(e){console.error('save',e.message); Object.assign(pend,it);} };
+  const pend_take=()=>{const o={};for(const k of Object.keys(pend)){o[k]=pend[k];delete pend[k];}return o;};
+  const put=(k,v)=>{ if(v==null){delete cache[k];pend[k]=null;} else {cache[k]=v;pend[k]=JSON.stringify(v,BufferJSON.replacer);} if(!timer) timer=setTimeout(flush,1500); };
+  const creds=cache.creds||initAuthCreds();
+  const keys={get:async(type,ids)=>{const o={};for(const id of ids){let v=cache[type+'-'+id]; if(v&&type==='app-state-sync-key') v=proto.Message.AppStateSyncKeyData.fromObject(v); o[id]=v;}return o;},
+    set:async(d)=>{for(const t in d)for(const id in d[t])put(t+'-'+id,d[t][id]);}};
+  return {creds,keys,saveCreds:async()=>put('creds',creds),flush};
+}
+let cur=null, off=false, starting=false;
+async function setQr(img,st,want){status=st; try{const r=await rpc('wk_qr_set',{p_img:img,p_status:st,p_want:want===undefined?null:want}); return r;}catch(e){console.error('qr',e.message);} return null;}
+async function goOff(){ off=true; try{ if(cur){ try{await cur.logout();}catch(e){} try{cur.end(undefined);}catch(e){} cur=null; } }catch(e){} await rpc('wk_ba_reset',{}).catch(()=>{}); await setQr(null,'off',false); }
+async function tick(){ // every 15s: heartbeat and on/off control
+  try{
+    const r=await rpc('wk_qr_ping',{});
+    const want=!(r&&r.want===false);
+    if(!want && !off) await goOff();
+    else if(want && off){ off=false; status='starting'; start(); }
+  }catch(e){console.error('tick',e.message);}
+}
+function text(m){const x=m.message||{};
+  return x.conversation||x.extendedTextMessage?.text||x.imageMessage?.caption||x.videoMessage?.caption||x.documentMessage?.caption||
+   (x.imageMessage?'📷 صورة':x.videoMessage?'🎥 فيديو':x.audioMessage?'🎤 رسالة صوتية':x.documentMessage?('📄 '+(x.documentMessage.fileName||'ملف')):x.stickerMessage?'استيكر':'')||'';}
+async function chatLabel(sock,m){
+  const jid=m.key.remoteJid; const grp=jid.endsWith('@g.us');
+  let chat;
+  if(grp){ if(!gcache.has(jid)){try{gcache.set(jid,(await sock.groupMetadata(jid)).subject);}catch{gcache.set(jid,jid.split('@')[0]);}} chat=gcache.get(jid); }
+  else chat=m.pushName||jid.split('@')[0];
+  const sender=grp?(m.pushName||(m.key.participant||'').split('@')[0]):null;
+  labels.set(jid,{chat,grp}); return {chat,sender,grp};
+}
+async function handle(sock,m){
+  if(!m.message||!m.key||m.key.fromMe||m.key.remoteJid==='status@broadcast'||m.key.remoteJid.endsWith('@newsletter')) return;
+  const x=m.message;
+  if(x.viewOnceMessage||x.viewOnceMessageV2||x.viewOnceMessageV2Extension) return; // boundary: no view-once
+  const pm=x.protocolMessage;
+  const ts=Number(m.messageTimestamp||Date.now()/1000)*1000;
+  if(pm&&pm.type===0){ // sender deleted for everyone
+    const l=labels.get(m.key.remoteJid)||await chatLabel(sock,m);
+    await rpc('wk_ingest',{p_items:[{uid:'wq-del-'+pm.key.id,chat:l.chat,sender:l.sender||null,body:'🚫 رسالة اتمسحت',kind:'deleted',ts,group:!!l.grp,app:'wa'}]}); return; }
+  if(pm) return;
+  const body=text(m); if(!body) return;
+  const l=await chatLabel(sock,m); const uid='wq-'+m.key.id;
+  await rpc('wk_ingest',{p_items:[{uid,chat:l.chat,sender:l.sender,body,ts,group:l.grp,app:'wa'}]});
+  const mt=x.imageMessage?['image',x.imageMessage]:x.videoMessage?['video',x.videoMessage]:x.audioMessage?['voice',x.audioMessage]:x.documentMessage?['doc',x.documentMessage]:null;
+  if(mt){ try{
+    const sz=Number(mt[1].fileLength||0); if(sz>9e6) return;
+    const buf=await downloadMediaMessage(m,'buffer',{},{logger:log,reuploadRequest:sock.updateMediaMessage});
+    await rpc('wk_put_file',{p_uid:'wqf-'+m.key.id,p_kind:mt[0],p_mime:mt[1].mimetype||'',p_name:mt[1].fileName||'',p_ts:ts,p_b64:buf.toString('base64'),p_msg_uid:uid});
+  }catch(e){console.error('media',e.message);} }
+}
+let fails=0;
+async function start(){
+  if(off) return; if(cur){ try{cur.end(undefined);}catch(e){} cur=null; }
+  let a; try{a=await loadAuth();}catch(e){console.error('auth',e.message); setTimeout(start,15000); return;}
+  const {version}=await fetchLatestBaileysVersion().catch(()=>({version:undefined}));
+  const sock=makeWASocket({version,auth:{creds:a.creds,keys:makeCacheableSignalKeyStore(a.keys,log)},logger:log,browser:Browsers.ubuntu('Chrome'),printQRInTerminal:false,syncFullHistory:false,markOnlineOnConnect:false,generateHighQualityLinkPreview:false});
+  cur=sock;
+  sock.ev.on('creds.update',a.saveCreds);
+  sock.ev.on('connection.update',async u=>{
+    if(off||cur!==sock) return;
+    if(u.qr){ const img=await QR.toDataURL(u.qr,{margin:2,width:320}); await setQr(img,'qr'); }
+    if(u.connection==='open'){ fails=0; await setQr(null,'connected'); }
+    if(u.connection==='close'){
+      const code=u.lastDisconnect?.error?.output?.statusCode;
+      if(code===DisconnectReason.loggedOut){ off=true; cur=null; await rpc('wk_ba_reset',{}).catch(()=>{}); await setQr(null,'off',false); }
+      else { const fast=(code===408||code===515||code===DisconnectReason.restartRequired||code===DisconnectReason.timedOut); await setQr(null,'reconnecting'); setTimeout(start,fast?1500:Math.min(60000,3000*(++fails))); }
+    }});
+  sock.ev.on('messages.upsert',async({messages,type})=>{ if(type!=='notify')return; for(const m of messages){ try{await handle(sock,m);}catch(e){console.error('msg',e.message);} } });
+}
+setInterval(tick,15000);
+process.on('unhandledRejection',e=>console.error('unh',e&&e.message));
+(async()=>{ try{ const r=await rpc('wk_qr_ping',{}); if(r&&r.want===false){ off=true; await setQr(null,'off',false); return; } }catch(e){} start(); })();
