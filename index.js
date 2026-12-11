@@ -115,6 +115,36 @@ async function pullOlder(sock){ // best effort: ask the phone for older messages
   }catch(e){console.error('pullOlder',e.message);}
   finally{ histRunning=false; lastPullAt=Date.now(); }
 }
+// outbox: send replies the admin queued (gated by wk.cfg.send_on, never retried)
+let obRunning=false;
+async function outboxTick(sock){
+  if(obRunning||off||cur!==sock) return; obRunning=true;
+  try{
+    for(let i=0;i<3;i++){
+      let row=null;
+      try{ row=await rpc('wk_outbox_claim',{}); }catch(e){ console.error('outbox-claim',e.message); break; }
+      if(!row||!row.id) break;
+      let jid=row.jid;
+      if(jid==='self'){ const me=(sock.user&&sock.user.id)||''; jid=String(me).split(':')[0].split('@')[0]+'@s.whatsapp.net'; }
+      try{
+        const sent=await sock.sendMessage(jid,{text:row.body});
+        const mid=(sent&&sent.key&&sent.key.id)||'';
+        await rpc('wk_outbox_done',{p_id:row.id,p_msg_id:mid});
+        if(mid&&row.chat!=='__self__'){
+          await rpc('wk_ingest',{p_items:[{uid:'wq-'+mid,chat:row.chat,sender:'أنا',body:row.body,ts:Date.now(),group:String(jid).endsWith('@g.us'),app:'wa',jid}]}).catch(()=>{});
+        }
+        console.error('outbox-sent',row.id,row.chat,mid);
+      }catch(e){
+        const m=String((e&&e.message)||e).slice(0,300);
+        console.error('outbox-fail',row.id,m);
+        await rpc('wk_outbox_fail',{p_id:row.id,p_error:m}).catch(()=>{});
+      }
+      await new Promise(r=>setTimeout(r,4000)); // human pacing between sends
+    }
+  }catch(e){ console.error('outbox',e.message); }
+  obRunning=false;
+}
+setInterval(()=>{ if(cur&&!off) outboxTick(cur).catch(()=>{}); },5000);
 let fails=0;
 async function start(){
   if(off) return; if(cur){ try{cur.end(undefined);}catch(e){} cur=null; }
