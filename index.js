@@ -43,24 +43,27 @@ async function chatLabel(sock,m){
   const jid=m.key.remoteJid; const grp=jid.endsWith('@g.us');
   let chat;
   if(grp){ if(!gcache.has(jid)){try{gcache.set(jid,(await sock.groupMetadata(jid)).subject);}catch{gcache.set(jid,jid.split('@')[0]);}} chat=gcache.get(jid); }
+  else if(m.key.fromMe){ const prev=labels.get(jid); chat=(prev&&prev.chat)||jid.split('@')[0]; } // his own sends must not rename the chat to his own pushName
   else chat=m.pushName||jid.split('@')[0];
   const sender=grp?(m.pushName||(m.key.participant||'').split('@')[0]):null;
   labels.set(jid,{chat,grp}); return {chat,sender,grp};
 }
 async function handle(sock,m){
-  if(!m.message||!m.key||m.key.fromMe||m.key.remoteJid==='status@broadcast'||m.key.remoteJid.endsWith('@newsletter')) return;
+  if(!m.message||!m.key||m.key.remoteJid==='status@broadcast'||m.key.remoteJid.endsWith('@newsletter')) return;
   const x=m.message;
   if(x.viewOnceMessage||x.viewOnceMessageV2||x.viewOnceMessageV2Extension) return; // boundary: no view-once
   const pm=x.protocolMessage;
   const ts=Number(m.messageTimestamp||Date.now()/1000)*1000;
-  if(pm&&pm.type===0){ // sender deleted for everyone
+  if(pm&&pm.type===0){ // sender deleted for everyone (incoming only, as before)
+    if(m.key.fromMe) return;
     const l=labels.get(m.key.remoteJid)||await chatLabel(sock,m);
     await rpc('wk_ingest',{p_items:[{uid:'wq-del-'+pm.key.id,chat:l.chat,sender:l.sender||null,body:'🚫 رسالة اتمسحت',kind:'deleted',ts,group:!!l.grp,app:'wa',jid:m.key.remoteJid}]}); return; }
   if(pm) return;
   const body=text(m); if(!body) return;
   const l=await chatLabel(sock,m); const uid='wq-'+m.key.id;
-  await rpc('wk_ingest',{p_items:[{uid,chat:l.chat,sender:l.sender,body,ts,group:l.grp,app:'wa',jid:m.key.remoteJid}]});
-  pullSoon(sock);
+  const sender=m.key.fromMe?'أنا':l.sender; // own sends are stored with this marker so the platform can count replies
+  await rpc('wk_ingest',{p_items:[{uid,chat:l.chat,sender,body,ts,group:l.grp,app:'wa',jid:m.key.remoteJid}]});
+  if(!m.key.fromMe) pullSoon(sock);
   const mt=x.imageMessage?['image',x.imageMessage]:x.videoMessage?['video',x.videoMessage]:x.audioMessage?['voice',x.audioMessage]:x.documentMessage?['doc',x.documentMessage]:null;
   if(mt){ try{
     const sz=Number(mt[1].fileLength||0); if(sz>9e6) return;
@@ -124,13 +127,15 @@ async function start(){
   sock.ev.on('connection.update',async u=>{
     if(off||cur!==sock) return;
     if(u.qr){ const img=await QR.toDataURL(u.qr,{margin:2,width:320}); await setQr(img,'qr'); }
-    if(u.connection==='open'){ fails=0; await setQr(null,'connected'); setTimeout(()=>pullOlder(sock),45000); }
+    if(u.connection==='open'){ fails=0; await setQr(null,'connected');
+      try{ const as=await rpc('wk_anchor',{}); for(const a of (as||[])){ if(a&&a.jid&&a.chat&&!labels.has(a.jid)) labels.set(a.jid,{chat:a.chat,grp:String(a.jid).endsWith('@g.us')}); } }catch(e){console.error('labels',e.message);}
+      setTimeout(()=>pullOlder(sock),45000); }
     if(u.connection==='close'){
       const code=u.lastDisconnect?.error?.output?.statusCode;
       if(code===DisconnectReason.loggedOut){ off=true; cur=null; await rpc('wk_ba_reset',{}).catch(()=>{}); await setQr(null,'off',false); }
       else { const fast=(code===408||code===515||code===DisconnectReason.restartRequired||code===DisconnectReason.timedOut); await setQr(null,'reconnecting'); setTimeout(start,fast?1500:Math.min(60000,3000*(++fails))); }
     }});
-  sock.ev.on('messages.upsert',async({messages,type})=>{ if(type!=='notify')return; for(const m of messages){ try{await handle(sock,m);}catch(e){console.error('msg',e.message);} } });
+  sock.ev.on('messages.upsert',async({messages,type})=>{ if(type!=='notify'&&type!=='append')return; for(const m of messages){ if(type==='append'&&!(m&&m.key&&m.key.fromMe))continue; try{await handle(sock,m);}catch(e){console.error('msg',e.message);} } });
   sock.ev.on('messaging-history.set',async({messages,syncType})=>{ if(off||cur!==sock) return; try{const n=await importHist(sock,messages); if(n)console.error('history-import',syncType,n);}catch(e){console.error('history',e.message);} });
 }
 setInterval(tick,15000);
