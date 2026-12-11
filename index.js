@@ -101,7 +101,7 @@ async function pullOlder(sock){ // best effort: ask the phone for older messages
       if(!anchors.length) break;
       let any=false;
       for(const a of anchors){
-        if(off||cur!==sock) return;
+        if(off||cur!==sock) throw new Error('session-changed'); // release the lock so a reconnect can pull again
         try{
           const before=histN; // wk_stats needs a web session, the device token cannot read it
           await sock.fetchMessageHistory(50,{remoteJid:a.jid,id:String(a.uid).replace(/^wq-/,''),fromMe:false},Number(a.ts));
@@ -113,7 +113,7 @@ async function pullOlder(sock){ // best effort: ask the phone for older messages
       if(!any) break;
     }
   }catch(e){console.error('pullOlder',e.message);}
-  histRunning=false; lastPullAt=Date.now();
+  finally{ histRunning=false; lastPullAt=Date.now(); }
 }
 let fails=0;
 async function start(){
