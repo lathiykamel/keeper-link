@@ -86,12 +86,12 @@ async function importHist(sock,messages){
       const l=await chatLabel(sock,m);
       const sender=m.key.fromMe?'أنا':l.sender;
       await rpc('wk_ingest',{p_items:[{uid:'wq-'+m.key.id,chat:l.chat,sender,body,ts,group:!!l.grp,app:'wa',jid:j}]});
-      n++;
+      n++; histN++;
     }catch(e){console.error('hist',e.message);}
   }
   return n;
 }
-let histRunning=false, lastPullAt=0, histTimer=null;
+let histRunning=false, lastPullAt=0, histTimer=null, histN=0;
 function pullSoon(sock){ clearTimeout(histTimer); histTimer=setTimeout(()=>{ if(Date.now()-lastPullAt>30*60e3){ lastPullAt=Date.now(); pullOlder(sock); } },120000); }
 async function pullOlder(sock){ // best effort: ask the phone for older messages per chat, a few rounds
   if(histRunning||off||cur!==sock) return; histRunning=true;
@@ -103,11 +103,10 @@ async function pullOlder(sock){ // best effort: ask the phone for older messages
       for(const a of anchors){
         if(off||cur!==sock) return;
         try{
-          const before=(await rpc('wk_stats',{})).total||0;
+          const before=histN; // wk_stats needs a web session, the device token cannot read it
           await sock.fetchMessageHistory(50,{remoteJid:a.jid,id:String(a.uid).replace(/^wq-/,''),fromMe:false},Number(a.ts));
           await new Promise(r=>setTimeout(r,20000)); // give the phone time to answer
-          const after=(await rpc('wk_stats',{})).total||0;
-          if(after>before) any=true;
+          if(histN>before) any=true;
         }catch(e){console.error('fetchHist',a.chat,e.message);}
         await new Promise(r=>setTimeout(r,3000));
       }
